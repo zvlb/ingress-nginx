@@ -143,6 +143,7 @@ func NewNGINXController(config *Configuration, mc metric.Collector) *NGINXContro
 		config.DisableSyncEvents)
 
 	n.syncQueue = task.NewTaskQueue(n.syncIngress)
+	n.syncEndpointsQueue = task.NewCustomTaskQueue(n.syncEndpoints, endpointsSyncKey)
 
 	if config.UpdateStatus {
 		n.syncStatus = status.NewStatusSyncer(status.Config{
@@ -227,6 +228,8 @@ type NGINXController struct {
 
 	syncQueue *task.Queue
 
+	syncEndpointsQueue *task.Queue
+
 	syncStatus status.Syncer
 
 	syncRateLimiter flowcontrol.RateLimiter
@@ -246,6 +249,10 @@ type NGINXController struct {
 
 	// runningConfig contains the running configuration in the Backend
 	runningConfig *ingress.Configuration
+
+	// runningConfigLock guards runningConfig, which is read and written by
+	// both syncIngress and syncEndpoints running on separate goroutines.
+	runningConfigLock sync.Mutex
 
 	t ngx_template.Writer
 
@@ -294,8 +301,11 @@ func (n *NGINXController) Start() {
 				n.metricCollector.OnStartedLeading(electionID)
 				// manually update SSL expiration metrics
 				// (to not wait for a reload)
-				n.metricCollector.SetSSLExpireTime(n.runningConfig.Servers)
-				n.metricCollector.SetSSLInfo(n.runningConfig.Servers)
+				n.runningConfigLock.Lock()
+				servers := n.runningConfig.Servers
+				n.runningConfigLock.Unlock()
+				n.metricCollector.SetSSLExpireTime(servers)
+				n.metricCollector.SetSSLInfo(servers)
 			},
 			OnStoppedLeading: func() {
 				n.metricCollector.OnStoppedLeading(electionID)
@@ -320,8 +330,24 @@ func (n *NGINXController) Start() {
 	n.start(cmd)
 
 	go n.syncQueue.Run(time.Second, n.stopCh)
+	go n.syncEndpointsQueue.Run(time.Second, n.stopCh)
 	// force initial sync
 	n.syncQueue.EnqueueTask(task.GetDummyObject("initial-sync"))
+
+	// Periodic full endpoints resync: a safety net for residual drift in the
+	// incremental endpoints path (see resyncEndpoints).
+	go func() {
+		ticker := time.NewTicker(endpointsFullResyncInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				n.syncEndpointsQueue.EnqueueTask(task.GetDummyObject(endpointsFullResyncKey))
+			case <-n.stopCh:
+				return
+			}
+		}
+	}()
 
 	// In case of error the temporal configuration file will
 	// be available up to five minutes after the error
@@ -366,6 +392,11 @@ func (n *NGINXController) Start() {
 				if evt.Type == store.ConfigurationEvent {
 					// TODO: is this necessary? Consider removing this special case
 					n.syncQueue.EnqueueTask(task.GetDummyObject("configmap-change"))
+					continue
+				}
+
+				if evt.Type == store.EndpointEvent {
+					n.syncEndpointsQueue.EnqueueTask(evt.Obj)
 					continue
 				}
 
@@ -866,7 +897,12 @@ func (n *NGINXController) setupSSLProxy() {
 // configureDynamically encodes new Backends in JSON format and POSTs the
 // payload to an internal HTTP endpoint handled by Lua.
 func (n *NGINXController) configureDynamically(pcfg *ingress.Configuration) error {
+	n.runningConfigLock.Lock()
 	backendsChanged := !reflect.DeepEqual(n.runningConfig.Backends, pcfg.Backends)
+	streamConfigurationChanged := !reflect.DeepEqual(n.runningConfig.TCPEndpoints, pcfg.TCPEndpoints) || !reflect.DeepEqual(n.runningConfig.UDPEndpoints, pcfg.UDPEndpoints)
+	serversChanged := !reflect.DeepEqual(n.runningConfig.Servers, pcfg.Servers)
+	n.runningConfigLock.Unlock()
+
 	if backendsChanged {
 		err := configureBackends(pcfg.Backends)
 		if err != nil {
@@ -874,7 +910,6 @@ func (n *NGINXController) configureDynamically(pcfg *ingress.Configuration) erro
 		}
 	}
 
-	streamConfigurationChanged := !reflect.DeepEqual(n.runningConfig.TCPEndpoints, pcfg.TCPEndpoints) || !reflect.DeepEqual(n.runningConfig.UDPEndpoints, pcfg.UDPEndpoints)
 	if streamConfigurationChanged {
 		err := updateStreamConfiguration(pcfg.TCPEndpoints, pcfg.UDPEndpoints)
 		if err != nil {
@@ -882,7 +917,6 @@ func (n *NGINXController) configureDynamically(pcfg *ingress.Configuration) erro
 		}
 	}
 
-	serversChanged := !reflect.DeepEqual(n.runningConfig.Servers, pcfg.Servers)
 	if serversChanged {
 		err := configureCertificates(pcfg.Servers)
 		if err != nil {

@@ -26,15 +26,18 @@ import (
 
 	"github.com/mitchellh/hashstructure/v2"
 	apiv1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networking "k8s.io/api/networking/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/operation"
 	"k8s.io/apimachinery/pkg/api/validate"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/ingress-nginx/internal/ingress/annotations"
 	"k8s.io/ingress-nginx/internal/ingress/annotations/canary"
 	"k8s.io/ingress-nginx/internal/ingress/annotations/log"
@@ -48,6 +51,7 @@ import (
 	"k8s.io/ingress-nginx/internal/ingress/metric/collectors"
 	"k8s.io/ingress-nginx/internal/k8s"
 	"k8s.io/ingress-nginx/internal/nginx"
+	"k8s.io/ingress-nginx/internal/task"
 	"k8s.io/ingress-nginx/pkg/apis/ingress"
 	utilingress "k8s.io/ingress-nginx/pkg/util/ingress"
 	"k8s.io/klog/v2"
@@ -60,6 +64,23 @@ const (
 	emptyZone                   = ""
 	orphanMetricLabelNoService  = "no-service"
 	orphanMetricLabelNoEndpoint = "no-endpoint"
+
+	// customDefaultBackendPrefix prefixes the name of the synthetic Backend
+	// created for a per-location custom default backend (see
+	// getBackendServers). It inherits .Service from the primary upstream but
+	// holds the Endpoints of the actual default-backend Service, so it must
+	// never be matched/patched by the incremental endpoints path.
+	customDefaultBackendPrefix = "custom-default-backend-"
+
+	// endpointsFullResyncKey is the reserved syncEndpointsQueue key used to
+	// trigger a periodic full endpoints resync (see resyncEndpoints),
+	// instead of a per-Service incremental patch.
+	endpointsFullResyncKey = "-full-endpoints-resync-"
+
+	// endpointsFullResyncInterval is how often the full endpoints resync
+	// runs, as a safety net for residual drift in the incremental endpoints
+	// path (see resyncEndpoints).
+	endpointsFullResyncInterval = 5 * time.Minute
 )
 
 // Configuration contains all the settings required by an Ingress controller
@@ -202,7 +223,10 @@ func (n *NGINXController) syncIngress(interface{}) error {
 		klog.Errorf("unexpected error hashing configuration: %v", err)
 	}
 
-	if n.runningConfig.Equal(pcfg) {
+	n.runningConfigLock.Lock()
+	noConfigChange := n.runningConfig.Equal(pcfg)
+	n.runningConfigLock.Unlock()
+	if noConfigChange {
 		if !n.lastConfigSuccess {
 			n.metricCollector.ConfigSuccess(hash, true)
 			n.lastConfigSuccess = true
@@ -213,7 +237,10 @@ func (n *NGINXController) syncIngress(interface{}) error {
 
 	n.metricCollector.SetHosts(hosts)
 
-	if !utilingress.IsDynamicConfigurationEnough(pcfg, n.runningConfig) {
+	n.runningConfigLock.Lock()
+	dynamicConfigurationEnough := utilingress.IsDynamicConfigurationEnough(pcfg, n.runningConfig)
+	n.runningConfigLock.Unlock()
+	if !dynamicConfigurationEnough {
 		klog.InfoS("Configuration changes detected, backend reload required")
 
 		pcfg.ConfigurationChecksum = fmt.Sprintf("%v", hash)
@@ -236,7 +263,9 @@ func (n *NGINXController) syncIngress(interface{}) error {
 		n.recorder.Eventf(k8s.IngressPodDetails, apiv1.EventTypeNormal, "RELOAD", "NGINX reload triggered due to a change in configuration")
 	}
 
+	n.runningConfigLock.Lock()
 	isFirstSync := n.runningConfig.Equal(&ingress.Configuration{})
+	n.runningConfigLock.Unlock()
 	if isFirstSync {
 		// For the initial sync it always takes some time for NGINX to start listening
 		// For large configurations it might take a while so we loop and back off
@@ -271,12 +300,401 @@ func (n *NGINXController) syncIngress(interface{}) error {
 		return err
 	}
 
+	n.runningConfigLock.Lock()
 	ri := utilingress.GetRemovedIngresses(n.runningConfig, pcfg)
 	rc := utilingress.GetRemovedCertificateSerialNumbers(n.runningConfig, pcfg)
+	n.runningConfig = pcfg
+	n.runningConfigLock.Unlock()
+
 	n.metricCollector.RemoveMetrics(ri, rc)
 
-	n.runningConfig = pcfg
+	return nil
+}
 
+// endpointsSyncKey is the syncEndpointsQueue key function. It resolves the
+// EndpointSlice enqueued for an EndpointEvent into the "namespace/name" key of
+// the Service it belongs to (from the kubernetes.io/service-name label), so
+// syncEndpoints can identify the affected Service directly from the queue
+// element without looking up the EndpointSlice again. The dummy object used
+// to trigger the periodic full endpoints resync is passed through as-is.
+func endpointsSyncKey(obj interface{}) (interface{}, error) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+
+	if dummy, ok := obj.(*metav1.ObjectMeta); ok && dummy.Name == endpointsFullResyncKey {
+		return endpointsFullResyncKey, nil
+	}
+
+	eps, ok := obj.(*discoveryv1.EndpointSlice)
+	if !ok {
+		return "", fmt.Errorf("expected *discoveryv1.EndpointSlice, got %T", obj)
+	}
+
+	svcName := eps.Labels[discoveryv1.LabelServiceName]
+	if svcName == "" {
+		return "", fmt.Errorf("EndpointSlice %v/%v has no %v label", eps.Namespace, eps.Name, discoveryv1.LabelServiceName)
+	}
+
+	return fmt.Sprintf("%v/%v", eps.Namespace, svcName), nil
+}
+
+// syncEndpoints updates, in place, only the Backends and TCP/UDP L4Services
+// whose Service endpoints changed, without rebuilding the full ingress model.
+// Triggered for EndpointSlice changes. The periodic full endpoints resync
+// (enqueued under endpointsFullResyncKey) is handled separately by
+// resyncEndpoints.
+func (n *NGINXController) syncEndpoints(obj interface{}) error {
+	n.syncRateLimiter.Accept()
+
+	if n.syncEndpointsQueue.IsShuttingDown() {
+		return nil
+	}
+
+	element, ok := obj.(task.Element)
+	if !ok {
+		klog.ErrorS(nil, "invalid item type received in syncEndpoints", "item", obj)
+		return nil
+	}
+
+	svcKey, ok := element.Key.(string)
+	if !ok || svcKey == "" {
+		klog.ErrorS(nil, "could not determine the Service for an Endpoints change", "key", element.Key)
+		return nil
+	}
+
+	if svcKey == endpointsFullResyncKey {
+		return n.resyncEndpoints()
+	}
+
+	svcNs, svcName, err := k8s.ParseNameNS(svcKey)
+	if err != nil {
+		klog.Errorf("Error parsing Service key %q: %v", svcKey, err)
+		return nil
+	}
+
+	pcfg, base, matched, resolveErr := n.patchEndpoints(svcNs, svcName)
+	if !matched {
+		if resolveErr != nil {
+			klog.Warningf("Service %q is used by an Ingress backend but its Endpoints could not be resolved, will retry: %v", svcKey, resolveErr)
+			return resolveErr
+		}
+		klog.V(3).Infof("Service %q is not used by any Ingress backend, skipping endpoints sync", svcKey)
+		return nil
+	}
+
+	if err := n.postConfigurationPatch(pcfg, base, svcKey); err != nil {
+		return err
+	}
+
+	n.mergeEndpointsPatch(pcfg, base, svcKey)
+
+	if resolveErr != nil {
+		// Some, but not all, of the matched Backends/L4Services failed to
+		// resolve; what did resolve was already posted and merged above.
+		// Return the error so the queue retries and picks up the rest.
+		return resolveErr
+	}
+
+	return nil
+}
+
+// resyncEndpoints performs a full rebuild of the ingress model (the same
+// ~80s pass syncIngress does) as a periodic safety net for residual drift in
+// the incremental endpoints path: a patch dropped after losing a race with a
+// full reload (see postConfigurationPatch and mergeEndpointsPatch), or a
+// stream service that scaled back up from zero Endpoints (patchL4Endpoints
+// cannot resurrect an entry it previously zeroed out). It POSTs the rebuilt
+// Backends the same way patchEndpoints does, then merges ONLY
+// Backends/TCPEndpoints/UDPEndpoints into runningConfig - never the whole
+// Configuration, which would resurrect the reload-swallowing bug (see
+// TestSyncEndpointsDoesNotReplaceServers).
+func (n *NGINXController) resyncEndpoints() error {
+	klog.V(2).Infof("Running periodic full endpoints resync")
+
+	ings := n.store.ListIngresses()
+	_, _, pcfg := n.getConfiguration(ings)
+
+	n.runningConfigLock.Lock()
+	base := n.runningConfig
+	n.runningConfigLock.Unlock()
+
+	if err := n.postConfigurationPatch(pcfg, base, "full endpoints resync"); err != nil {
+		return err
+	}
+
+	n.mergeEndpointsPatch(pcfg, base, "full endpoints resync")
+
+	return nil
+}
+
+// postConfigurationPatch POSTs pcfg via configureDynamically, retrying with
+// exponential backoff. Before each attempt it verifies, under
+// runningConfigLock, that runningConfig still points at base: if syncIngress
+// replaced it wholesale in the meantime (e.g. a full reload picked up a new
+// Ingress), pcfg was computed from data that is now stale, and POSTing it
+// would push stale Backends to Lua that nothing would ever correct (a later
+// syncIngress may see its own pcfg as unchanged against the now-adopted
+// stale Backends and skip a needed reload). In that case the attempt is
+// aborted and an error is returned so the caller's queue entry is retried.
+func (n *NGINXController) postConfigurationPatch(pcfg, base *ingress.Configuration, label string) error {
+	retry := wait.Backoff{
+		Steps:    1 + n.cfg.DynamicConfigurationRetries,
+		Duration: time.Second,
+		Factor:   1.3,
+		Jitter:   0.1,
+	}
+
+	retriesRemaining := retry.Steps
+	err := wait.ExponentialBackoff(retry, func() (bool, error) {
+		if !n.runningConfigMatches(base) {
+			return false, fmt.Errorf("running configuration changed concurrently, aborting endpoints POST for %q", label)
+		}
+
+		err := n.configureDynamically(pcfg)
+		if err == nil {
+			klog.V(2).Infof("Endpoints reconfiguration succeeded.")
+			return true, nil
+		}
+		retriesRemaining--
+		if retriesRemaining > 0 {
+			klog.Warningf("Endpoints reconfiguration failed (retrying; %d retries left): %v", retriesRemaining, err)
+			return false, nil
+		}
+		klog.Warningf("Endpoints reconfiguration failed: %v", err)
+		return false, err
+	})
+	if err != nil {
+		klog.Errorf("Unexpected failure reconfiguring NGINX Endpoints:\n%v", err)
+		return err
+	}
+
+	return nil
+}
+
+// runningConfigMatches reports whether runningConfig still points at base.
+func (n *NGINXController) runningConfigMatches(base *ingress.Configuration) bool {
+	n.runningConfigLock.Lock()
+	defer n.runningConfigLock.Unlock()
+	return n.runningConfig == base
+}
+
+// mergeEndpointsPatch merges a Backends/TCPEndpoints/UDPEndpoints patch,
+// computed from base, into the current running configuration. If
+// n.runningConfig no longer points at base, syncIngress replaced the running
+// configuration wholesale while this endpoints patch was in flight (e.g. a
+// full reload picked up a new Ingress); merging the patch in that case would
+// silently drop whatever syncIngress just added, so it is dropped instead.
+// The next EndpointSlice event (or the reload itself) will bring Backends up
+// to date.
+func (n *NGINXController) mergeEndpointsPatch(pcfg, base *ingress.Configuration, label string) {
+	n.runningConfigLock.Lock()
+	defer n.runningConfigLock.Unlock()
+
+	if n.runningConfig != base {
+		klog.Warningf("Running configuration changed concurrently, dropping stale endpoints patch for %q", label)
+		return
+	}
+
+	n.runningConfig.Backends = pcfg.Backends
+	n.runningConfig.TCPEndpoints = pcfg.TCPEndpoints
+	n.runningConfig.UDPEndpoints = pcfg.UDPEndpoints
+}
+
+// patchEndpoints recomputes the Endpoints of the Backends and L4Services
+// (TCP/UDP) backed by the Service svcNs/svcName, using the same endpoint
+// resolution code used when building the full configuration (serviceEndpoints
+// / getEndpointsFromSlices). It returns a copy of the running configuration
+// with only the matching Backends/L4Services replaced by new values, the
+// *ingress.Configuration the patch was computed from (so the caller can
+// detect a concurrent full rebuild before merging it back), whether any
+// Backend/L4Service was actually patched, and an error if the Service is
+// referenced by a Backend/L4Service but its current Endpoints could not be
+// resolved (a transient store error) - as opposed to matched==false with a
+// nil error, which means nothing references the Service at all.
+//
+// Backends configured with the service-upstream annotation are left
+// untouched, since their single Endpoint is the Service ClusterIP and does
+// not change when Pods come and go. Synthetic custom-default-backend-*
+// Backends are also left untouched: they inherit .Service from the primary
+// upstream but hold the Endpoints of the actual default-backend Service (see
+// getBackendServers), so matching them by Service ns/name would overwrite
+// their Endpoints with the primary Service's Pods.
+func (n *NGINXController) patchEndpoints(svcNs, svcName string) (pcfg, base *ingress.Configuration, matched bool, err error) {
+	svcKey := fmt.Sprintf("%v/%v", svcNs, svcName)
+
+	n.runningConfigLock.Lock()
+	base = n.runningConfig
+	snapshot := *base
+	n.runningConfigLock.Unlock()
+
+	matchedBackends := 0
+	referenced := false
+	var resolveErr error
+
+	// Preserve nilness: reflect.DeepEqual (used by configureDynamically to
+	// decide what to POST) treats a nil slice and an empty non-nil slice as
+	// different, so an unconditional make()+copy() here would make every
+	// syncEndpoints call look like a change even when nothing matched.
+	var newBackends []*ingress.Backend
+	if len(snapshot.Backends) > 0 {
+		newBackends = make([]*ingress.Backend, len(snapshot.Backends))
+		copy(newBackends, snapshot.Backends)
+	}
+	for i, backend := range snapshot.Backends {
+		if backend.Service == nil ||
+			backend.Service.Namespace != svcNs ||
+			backend.Service.Name != svcName {
+			continue
+		}
+
+		if strings.HasPrefix(backend.Name, customDefaultBackendPrefix) {
+			continue
+		}
+
+		referenced = true
+
+		if backendUsesServiceUpstream(snapshot.Servers, backend.Name) {
+			continue
+		}
+
+		endpoints, epErr := n.serviceEndpoints(svcKey, backend.Port.String())
+		if epErr != nil {
+			klog.Warningf("Error obtaining Endpoints for Service %q: %v", svcKey, epErr)
+			resolveErr = epErr
+			continue
+		}
+
+		nb := backend.DeepCopy()
+		nb.Endpoints = endpoints
+		newBackends[i] = nb
+		matchedBackends++
+	}
+
+	newTCP, tcpMatched, tcpReferenced, tcpErr := n.patchL4Endpoints(snapshot.TCPEndpoints, svcNs, svcName, apiv1.ProtocolTCP)
+	newUDP, udpMatched, udpReferenced, udpErr := n.patchL4Endpoints(snapshot.UDPEndpoints, svcNs, svcName, apiv1.ProtocolUDP)
+
+	referenced = referenced || tcpReferenced || udpReferenced
+	if resolveErr == nil {
+		resolveErr = tcpErr
+	}
+	if resolveErr == nil {
+		resolveErr = udpErr
+	}
+
+	if matchedBackends == 0 && !tcpMatched && !udpMatched {
+		if referenced {
+			return nil, base, false, resolveErr
+		}
+		return nil, base, false, nil
+	}
+
+	klog.V(2).InfoS("Patching Endpoints for Service", "service", svcKey, "backends", matchedBackends)
+
+	patched := snapshot
+	patched.Backends = newBackends
+	patched.TCPEndpoints = newTCP
+	patched.UDPEndpoints = newUDP
+
+	return &patched, base, true, resolveErr
+}
+
+// backendUsesServiceUpstream reports whether the Backend with the given name
+// was configured with the service-upstream annotation, in which case its
+// Endpoints must not be recomputed from EndpointSlices.
+func backendUsesServiceUpstream(servers []*ingress.Server, name string) bool {
+	for _, server := range servers {
+		for _, loc := range server.Locations {
+			if loc.Backend != name {
+				continue
+			}
+			return loc.Ingress != nil && loc.Ingress.ParsedAnnotations != nil && loc.Ingress.ParsedAnnotations.ServiceUpstream
+		}
+	}
+	return false
+}
+
+// patchL4Endpoints recomputes the Endpoints of the L4Services (TCP or UDP)
+// backed by the Service svcNs/svcName. It returns the patched services,
+// whether any were changed, whether any L4Service references the Service at
+// all (regardless of whether resolution succeeded), and the last error
+// encountered resolving a referenced L4Service's Endpoints, if any.
+func (n *NGINXController) patchL4Endpoints(l4Services []ingress.L4Service, svcNs, svcName string, proto apiv1.Protocol) (services []ingress.L4Service, matched, referenced bool, err error) {
+	if len(l4Services) == 0 {
+		return l4Services, false, false, nil
+	}
+
+	newServices := make([]ingress.L4Service, len(l4Services))
+	copy(newServices, l4Services)
+
+	svcKey := fmt.Sprintf("%v/%v", svcNs, svcName)
+
+	for i, l4 := range l4Services {
+		if l4.Backend.Namespace != svcNs || l4.Backend.Name != svcName {
+			continue
+		}
+		referenced = true
+
+		svc, svcErr := n.store.GetService(svcKey)
+		if svcErr != nil {
+			klog.Warningf("Error obtaining Service %q: %v", svcKey, svcErr)
+			err = svcErr
+			continue
+		}
+
+		var zone string
+		if n.cfg.EnableTopologyAwareRouting {
+			zone = getIngressPodZone(svc)
+		}
+
+		endpoints := n.streamServiceEndpoints(svc, l4.Backend.Port, proto, zone)
+		if len(endpoints) == 0 {
+			// getStreamServices (the full path) drops a stream service
+			// entirely when it has no active Endpoints; incrementally we
+			// cannot remove entries from TCPEndpoints/UDPEndpoints (the
+			// external port list comes from the TCP/UDP ConfigMap, which
+			// only a full rebuild re-derives), so instead clear its
+			// Endpoints to stop routing to dead IPs. If the Service later
+			// scales back up, its Endpoints stay empty here until the
+			// periodic full endpoints resync (resyncEndpoints) picks it
+			// back up.
+			klog.Warningf("Service %q does not have any active Endpoint for %v port %v, clearing stream endpoints", svcKey, proto, l4.Backend.Port.String())
+			newServices[i].Endpoints = []ingress.Endpoint{}
+			newServices[i].Service = svc
+			matched = true
+			continue
+		}
+
+		newServices[i].Endpoints = endpoints
+		newServices[i].Service = svc
+		matched = true
+	}
+
+	return newServices, matched, referenced, err
+}
+
+// streamServiceEndpoints resolves the Endpoints of the Service port used by a
+// TCP/UDP L4Service, matching the port selection logic used by getStreamServices.
+func (n *NGINXController) streamServiceEndpoints(svc *apiv1.Service, port intstr.IntOrString, proto apiv1.Protocol, zone string) []ingress.Endpoint {
+	svcPort := port.String()
+
+	if targetPort, err := strconv.Atoi(svcPort); err == nil {
+		for i := range svc.Spec.Ports {
+			sp := svc.Spec.Ports[i]
+			//nolint:gosec // Ignore G109 error
+			if sp.Port == int32(targetPort) && sp.Protocol == proto {
+				return getEndpointsFromSlices(svc, &sp, proto, zone, n.store.GetServiceEndpointsSlices)
+			}
+		}
+		return nil
+	}
+
+	for i := range svc.Spec.Ports {
+		sp := svc.Spec.Ports[i]
+		if sp.Name == svcPort && sp.Protocol == proto {
+			return getEndpointsFromSlices(svc, &sp, proto, zone, n.store.GetServiceEndpointsSlices)
+		}
+	}
 	return nil
 }
 
